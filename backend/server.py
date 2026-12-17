@@ -284,23 +284,59 @@ class BotState:
             self._stop_event.wait(60)
 
     def _check_paper_positions(self):
+        MAX_PRICE_AGE_SECONDS = 90
+        now = time.time()
+
         with self._accounts_lock:
             accounts = list(self._accounts.values())
+
         with self.lock:
-            prices = {
-                symbol: data["current_price"]
-                for symbol, data in self.market_data.items()
-                if data["current_price"] > 0
-            }
+            prices = {}
+
+            for symbol, data in self.market_data.items():
+                price = data.get("current_price", 0.0)
+                last_update = data.get("last_update", 0.0)
+                error = data.get("error")
+
+                if error:
+                    logger.warning(
+                        "Skipping paper exit check for %s: "
+                        "latest market refresh failed: %s",
+                        symbol,
+                        error,
+                    )
+                    continue
+
+                if not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+                    continue
+
+                if not isinstance(last_update, (int, float)) or not math.isfinite(last_update):
+                    continue
+
+                price_age = now - last_update
+
+                if price_age < 0 or price_age > MAX_PRICE_AGE_SECONDS:
+                    logger.warning(
+                        "Skipping paper exit check for %s: "
+                        "market price is stale (age: %.1f seconds).",
+                        symbol,
+                        price_age,
+                    )
+                    continue
+
+                prices[symbol] = float(price)
+
         for account in accounts:
             with account.lock:
                 changed = False
+
                 for symbol, price in prices.items():
                     if account.portfolio.check_stop_loss_take_profit(
                         symbol,
                         price,
                     ):
                         changed = True
+
                 if changed:
                     account.persist()
 
