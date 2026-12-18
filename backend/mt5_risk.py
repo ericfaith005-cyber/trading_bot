@@ -5,7 +5,7 @@ READ-ONLY / PRE-TRADE CHECKS ONLY.
 This module does NOT send orders.
 
 This module:
-- Reads exact Exness MT5 symbol specifications.
+- Reads broker-provided MT5 symbol specifications.
 - Refreshes and validates live MT5 bid/ask ticks.
 - Uses MT5 order_calc_profit() for broker-aware risk calculation.
 - Uses MT5 order_calc_margin() for broker-aware margin checks.
@@ -18,17 +18,18 @@ This module:
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
+import math
 from typing import Dict, Any, Optional
 
 import MetaTrader5 as mt5
 
 
-# Human-readable bot symbols -> exact Exness MT5 symbols.
+# Human-readable bot symbols -> configured MT5 symbols.
 MT5_SYMBOLS = {
-    "EUR/USD": "EURUSDm",
-    "GBP/USD": "GBPUSDm",
-    "USD/JPY": "USDJPYm",
-    "GBP/JPY": "GBPJPYm",
+    "EUR/USD": "EURUSD",
+    "GBP/USD": "GBPUSD",
+    "USD/JPY": "USDJPY",
+    "GBP/JPY": "GBPJPY",
 }
 
 
@@ -46,6 +47,20 @@ class MT5RiskManager:
         self.tick_refresh_delay_seconds = max(
             0.0, float(tick_refresh_delay_seconds)
         )
+
+        if not math.isfinite(self.max_risk_pct):
+            raise ValueError("Risk percentage must be finite.")
+
+        if not 0 < self.max_risk_pct <= 0.01:
+            raise ValueError(
+                "Maximum risk must be greater than 0 and no more than 1%."
+            )
+
+        if self.max_spread_points <= 0:
+            raise ValueError("Maximum spread must be positive.")
+
+        if not math.isfinite(self.tick_refresh_delay_seconds):
+            raise ValueError("Tick refresh delay must be finite.")
 
     def connect(self) -> bool:
         """Connect to the installed MT5 terminal."""
@@ -141,6 +156,47 @@ class MT5RiskManager:
             f"bid={last_bid}, ask={last_ask}, "
             f"error={mt5.last_error()}"
         )
+    def validate_stop_direction(
+        self,
+        direction: str,
+        entry_price: float,
+        stop_loss: float,
+    ) -> bool:
+        """
+        Validate stop-loss placement against executable entry price.
+
+        BUY  -> stop-loss must be below entry.
+        SELL -> stop-loss must be above entry.
+
+        Read-only. Never sends orders.
+        """
+        if not isinstance(direction, str):
+            return False
+
+        direction = direction.strip().upper()
+
+        if direction not in ("BUY", "SELL"):
+            return False
+
+        try:
+            entry_price = float(entry_price)
+            stop_loss = float(stop_loss)
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+        if not math.isfinite(entry_price):
+            return False
+
+        if not math.isfinite(stop_loss):
+            return False
+
+        if entry_price <= 0 or stop_loss <= 0:
+            return False
+
+        if direction == "BUY":
+            return stop_loss < entry_price
+
+        return stop_loss > entry_price
 
     def get_entry_price(
         self,
@@ -207,23 +263,6 @@ class MT5RiskManager:
             "trade_exemode": int(info.trade_exemode),
         }
 
-    def validate_stop_direction(
-        self,
-        direction: str,
-        entry_price: float,
-        stop_loss: float,
-    ) -> bool:
-        """Check that the stop-loss is on the correct side."""
-        direction = direction.upper()
-
-        if direction == "BUY":
-            return stop_loss < entry_price
-
-        if direction == "SELL":
-            return stop_loss > entry_price
-
-        return False
-
     def calculate_loss_at_stop(
         self,
         symbol: str,
@@ -238,37 +277,59 @@ class MT5RiskManager:
 
         This does NOT place an order.
         """
-        mt5_symbol = self.get_mt5_symbol(symbol)
+        values = {
+            "volume": volume,
+            "entry_price": entry_price,
+            "stop_loss": stop_loss,
+        }
+
+        for name, value in values.items():
+            try:
+                number = float(value)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Invalid {name}: {value}") from exc
+
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError(f"{name} must be finite and positive.")
+
+            values[name] = number
+
+        if not isinstance(direction, str):
+            raise ValueError("direction must be BUY or SELL")
 
         direction = direction.upper()
 
         if direction == "BUY":
             order_type = mt5.ORDER_TYPE_BUY
-
         elif direction == "SELL":
             order_type = mt5.ORDER_TYPE_SELL
-
         else:
-            raise ValueError(
-                "direction must be BUY or SELL"
-            )
+            raise ValueError("direction must be BUY or SELL")
+
+        mt5_symbol = self.get_mt5_symbol(symbol)
 
         profit = mt5.order_calc_profit(
             order_type,
             mt5_symbol,
-            float(volume),
-            float(entry_price),
-            float(stop_loss),
+            values["volume"],
+            values["entry_price"],
+            values["stop_loss"],
         )
 
         if profit is None:
-            error = mt5.last_error()
-
             raise RuntimeError(
-                f"order_calc_profit failed: {error}"
+                f"order_calc_profit failed: {mt5.last_error()}"
             )
 
-        return abs(float(profit))
+        try:
+            profit = float(profit)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("MT5 returned an invalid profit calculation.") from exc
+
+        if not math.isfinite(profit):
+            raise RuntimeError("MT5 returned a non-finite profit calculation.")
+
+        return abs(profit)
 
     def calculate_margin_required(
         self,
@@ -282,7 +343,20 @@ class MT5RiskManager:
 
         This is read-only. No order is sent.
         """
-        mt5_symbol = self.get_mt5_symbol(symbol)
+        try:
+            volume = float(volume)
+            entry_price = float(entry_price)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Volume and entry price must be numeric.") from exc
+
+        if not math.isfinite(volume) or volume <= 0:
+            raise ValueError("Volume must be finite and positive.")
+
+        if not math.isfinite(entry_price) or entry_price <= 0:
+            raise ValueError("Entry price must be finite and positive.")
+
+        if not isinstance(direction, str):
+            raise ValueError("direction must be BUY or SELL")
 
         direction = direction.upper()
 
@@ -291,15 +365,15 @@ class MT5RiskManager:
         elif direction == "SELL":
             order_type = mt5.ORDER_TYPE_SELL
         else:
-            raise ValueError(
-                "direction must be BUY or SELL"
-            )
+            raise ValueError("direction must be BUY or SELL")
+
+        mt5_symbol = self.get_mt5_symbol(symbol)
 
         margin = mt5.order_calc_margin(
             order_type,
             mt5_symbol,
-            float(volume),
-            float(entry_price),
+            volume,
+            entry_price,
         )
 
         if margin is None:
@@ -308,12 +382,14 @@ class MT5RiskManager:
                 f"{mt5.last_error()}"
             )
 
-        margin = float(margin)
+        try:
+            margin = float(margin)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("MT5 returned invalid margin.") from exc
 
-        if margin < 0:
+        if not math.isfinite(margin) or margin < 0:
             raise RuntimeError(
-                f"MT5 returned invalid negative margin for "
-                f"{mt5_symbol}: {margin}"
+                f"MT5 returned invalid margin for {mt5_symbol}: {margin}"
             )
 
         return margin
@@ -414,21 +490,51 @@ class MT5RiskManager:
             if free_margin is None:
                 free_margin = float(account.margin_free)
 
-        account_equity = float(account_equity)
-        free_margin = float(free_margin)
+        try:
+            account_equity = float(account_equity)
+            free_margin = float(free_margin)
+
+            minimum_volume = float(info.volume_min)
+            maximum_volume = float(info.volume_max)
+            volume_step = float(info.volume_step)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError(
+                "MT5 returned invalid account or volume specifications."
+            ) from exc
+
+        account_values = {
+            "account_equity": account_equity,
+            "free_margin": free_margin,
+            "minimum_volume": minimum_volume,
+            "maximum_volume": maximum_volume,
+            "volume_step": volume_step,
+        }
+
+        for name, value in account_values.items():
+            if not math.isfinite(value):
+                raise RuntimeError(f"Invalid non-finite MT5 value: {name}")
+
+        if account_equity <= 0:
+            raise RuntimeError("Account equity must be positive.")
+
+        if free_margin < 0:
+            raise RuntimeError("Free margin cannot be negative.")
+
+        if minimum_volume <= 0:
+            raise RuntimeError("Broker minimum volume must be positive.")
+
+        if maximum_volume < minimum_volume:
+            raise RuntimeError(
+                "Broker maximum volume is below minimum volume."
+            )
+
+        if volume_step <= 0:
+            raise RuntimeError("Broker volume step must be positive.")
 
         allowed_risk = account_equity * self.max_risk_pct
 
-        minimum_volume = float(info.volume_min)
-        maximum_volume = float(info.volume_max)
-        volume_step = float(info.volume_step)
-
-        if minimum_volume <= 0 or volume_step <= 0:
-            raise RuntimeError(
-                f"Invalid broker volume settings for "
-                f"{self.get_mt5_symbol(symbol)}: "
-                f"min={minimum_volume}, step={volume_step}"
-            )
+        if not math.isfinite(allowed_risk) or allowed_risk <= 0:
+            raise RuntimeError("Calculated risk allowance is invalid.")
 
         minimum_lot_loss = self.calculate_loss_at_stop(
             symbol=symbol,
@@ -482,6 +588,15 @@ class MT5RiskManager:
         )
 
         def candidate_is_safe(candidate_volume: float) -> bool:
+            if not math.isfinite(candidate_volume):
+                return False
+
+            if candidate_volume < minimum_volume:
+                return False
+
+            if candidate_volume > maximum_volume:
+                return False
+
             candidate_loss = self.calculate_loss_at_stop(
                 symbol=symbol,
                 direction=direction,
@@ -490,9 +605,6 @@ class MT5RiskManager:
                 stop_loss=stop_loss,
             )
 
-            if candidate_loss > allowed_risk:
-                return False
-
             candidate_margin = self.calculate_margin_required(
                 symbol=symbol,
                 direction=direction,
@@ -500,19 +612,14 @@ class MT5RiskManager:
                 entry_price=entry_price,
             )
 
-            return candidate_margin <= free_margin
-
-        if not candidate_is_safe(minimum_volume):
-            return {
-                "safe_volume_available": False,
-                "max_safe_volume": 0.0,
-                "allowed_risk": allowed_risk,
-                "free_margin": free_margin,
-                "minimum_volume": minimum_volume,
-                "minimum_lot_loss": minimum_lot_loss,
-                "minimum_lot_margin": minimum_lot_margin,
-                "reason": "Minimum volume failed broker safety checks.",
-            }
+            return (
+                math.isfinite(candidate_loss)
+                and candidate_loss >= 0
+                and candidate_loss <= allowed_risk
+                and math.isfinite(candidate_margin)
+                and candidate_margin >= 0
+                and candidate_margin <= free_margin
+            )
 
         low = 0
         high = max_steps
@@ -520,6 +627,7 @@ class MT5RiskManager:
         while low < high:
             mid = (low + high + 1) // 2
             candidate = minimum_volume + (mid * volume_step)
+
             candidate = self._floor_to_step(
                 candidate,
                 minimum_volume,
@@ -535,6 +643,7 @@ class MT5RiskManager:
                 high = mid - 1
 
         safe_volume = minimum_volume + (low * volume_step)
+
         safe_volume = min(
             maximum_volume,
             self._floor_to_step(
@@ -559,9 +668,18 @@ class MT5RiskManager:
             entry_price=entry_price,
         )
 
+        final_safe = (
+            math.isfinite(safe_volume)
+            and minimum_volume <= safe_volume <= maximum_volume
+            and math.isfinite(safe_loss)
+            and 0 <= safe_loss <= allowed_risk
+            and math.isfinite(safe_margin)
+            and 0 <= safe_margin <= free_margin
+        )
+
         return {
-            "safe_volume_available": safe_volume >= minimum_volume,
-            "max_safe_volume": float(safe_volume),
+            "safe_volume_available": final_safe,
+            "max_safe_volume": float(safe_volume) if final_safe else 0.0,
             "allowed_risk": allowed_risk,
             "free_margin": free_margin,
             "minimum_volume": minimum_volume,
@@ -570,6 +688,9 @@ class MT5RiskManager:
             "estimated_loss_at_safe_volume": safe_loss,
             "estimated_margin_at_safe_volume": safe_margin,
             "volume_step": volume_step,
+            "reason": None if final_safe else (
+                "Final position sizing failed safety validation."
+            ),
         }
 
 
@@ -755,61 +876,99 @@ class MT5RiskManager:
         """
         Perform deterministic broker-aware pre-trade safety checks.
 
-        IMPORTANT:
-        The supplied entry_price is retained for API compatibility, but
-        the broker's CURRENT executable-side price is authoritative.
-
+        The broker's current executable-side quote is authoritative.
         This function NEVER sends an order.
         """
-        direction = direction.upper()
+        if not isinstance(direction, str):
+            raise ValueError("direction must be BUY or SELL")
+
+        direction = direction.strip().upper()
 
         if direction not in ("BUY", "SELL"):
-            raise ValueError(
-                "direction must be BUY or SELL"
-            )
+            raise ValueError("direction must be BUY or SELL")
+
+        try:
+            supplied_entry = float(entry_price)
+            stop_loss = float(stop_loss)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Entry price and stop-loss must be numeric") from exc
+
+        if (
+            not math.isfinite(supplied_entry)
+            or supplied_entry <= 0
+            or not math.isfinite(stop_loss)
+            or stop_loss <= 0
+        ):
+            raise ValueError("Entry price and stop-loss must be finite and positive")
 
         info = self.get_symbol_info(symbol)
         tick = self.get_tick(symbol)
 
-        broker_entry_price = (
-            float(tick.ask)
-            if direction == "BUY"
-            else float(tick.bid)
-        )
+        try:
+            bid = float(tick.bid)
+            ask = float(tick.ask)
+            point = float(info.point)
+            minimum_volume = float(info.volume_min)
+            trade_mode = int(info.trade_mode)
+        except (AttributeError, TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("Invalid MT5 symbol or tick specifications") from exc
+
+        if (
+            not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or bid <= 0
+            or ask <= 0
+            or ask < bid
+        ):
+            raise RuntimeError("MT5 returned invalid bid/ask prices")
+
+        if not math.isfinite(point) or point <= 0:
+            raise RuntimeError("MT5 returned an invalid symbol point size")
+
+        if not math.isfinite(minimum_volume) or minimum_volume <= 0:
+            raise RuntimeError("MT5 returned an invalid minimum volume")
+
+        if trade_mode == 0:
+            raise RuntimeError("Trading is disabled for this MT5 symbol")
+
+        broker_entry_price = ask if direction == "BUY" else bid
 
         if account_equity is None:
             account = mt5.account_info()
-
             if account is None:
                 raise RuntimeError(
-                    f"Could not read MT5 account: "
-                    f"{mt5.last_error()}"
+                    f"Could not read MT5 account: {mt5.last_error()}"
                 )
-
-            account_equity = float(account.equity)
-            free_margin = float(account.margin_free)
+            account_equity = account.equity
+            free_margin = account.margin_free
         else:
             account = mt5.account_info()
-            free_margin = (
-                float(account.margin_free)
-                if account is not None
-                else 0.0
-            )
+            if account is None:
+                free_margin = 0.0
+            else:
+                free_margin = account.margin_free
 
-        account_equity = float(account_equity)
+        try:
+            account_equity = float(account_equity)
+            free_margin = float(free_margin)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise RuntimeError("Invalid MT5 account values") from exc
 
-        allowed_risk = (
-            account_equity * self.max_risk_pct
-        )
+        if not math.isfinite(account_equity) or account_equity <= 0:
+            raise RuntimeError("Account equity must be finite and positive")
 
-        minimum_volume = float(info.volume_min)
+        if not math.isfinite(free_margin) or free_margin < 0:
+            raise RuntimeError("Free margin must be finite and non-negative")
 
-        # The AI stop is kept exactly as supplied, but it is validated
-        # against the broker's current executable entry price.
+        allowed_risk = account_equity * self.max_risk_pct
+
+        if not math.isfinite(allowed_risk) or allowed_risk <= 0:
+            raise RuntimeError("Calculated risk allowance is invalid")
+
         stop_direction_ok = self.validate_stop_direction(
             direction=direction,
             entry_price=broker_entry_price,
-            stop_loss=float(stop_loss),
+            stop_loss=stop_loss,
         )
 
         minimum_lot_loss = None
@@ -821,7 +980,7 @@ class MT5RiskManager:
                 direction=direction,
                 volume=minimum_volume,
                 entry_price=broker_entry_price,
-                stop_loss=float(stop_loss),
+                stop_loss=stop_loss,
             )
 
             minimum_lot_margin = self.calculate_margin_required(
@@ -831,49 +990,30 @@ class MT5RiskManager:
                 entry_price=broker_entry_price,
             )
 
-        spread_price = float(tick.ask) - float(tick.bid)
-        spread_points = int(round(
-            spread_price / float(info.point)
-        ))
+        spread_price = ask - bid
+        spread_points = int(round(spread_price / point))
 
         checks = {
-            "account_equity_positive": (
-                account_equity > 0
-            ),
-
-            "free_margin_non_negative": (
-                free_margin >= 0
-            ),
-
-            "valid_entry": (
-                broker_entry_price > 0
-            ),
-
-            "valid_stop": (
-                float(stop_loss) > 0
-            ),
-
-            "stop_direction_valid": (
-                stop_direction_ok
-            ),
-
+            "account_equity_positive": account_equity > 0,
+            "free_margin_non_negative": free_margin >= 0,
+            "valid_entry": broker_entry_price > 0,
+            "valid_stop": stop_loss > 0,
+            "stop_direction_valid": stop_direction_ok,
             "minimum_lot_risk_ok": (
                 minimum_lot_loss is not None
-                and minimum_lot_loss <= allowed_risk
+                and math.isfinite(minimum_lot_loss)
+                and 0 <= minimum_lot_loss <= allowed_risk
             ),
-
             "minimum_lot_margin_ok": (
                 minimum_lot_margin is not None
-                and minimum_lot_margin <= free_margin
+                and math.isfinite(minimum_lot_margin)
+                and 0 <= minimum_lot_margin <= free_margin
             ),
-
             "spread_ok": (
-                spread_points <= self.max_spread_points
+                spread_points >= 0
+                and spread_points <= self.max_spread_points
             ),
-
-            "trade_mode_available": (
-                int(info.trade_mode) != 0
-            ),
+            "trade_mode_available": trade_mode != 0,
         }
 
         sizing = None
@@ -883,10 +1023,36 @@ class MT5RiskManager:
                 symbol=symbol,
                 direction=direction,
                 entry_price=broker_entry_price,
-                stop_loss=float(stop_loss),
+                stop_loss=stop_loss,
                 account_equity=account_equity,
                 free_margin=free_margin,
             )
+
+        def valid_sizing_number(key: str, upper_limit: float) -> bool:
+            if not isinstance(sizing, dict):
+                return False
+
+            try:
+                value = float(sizing[key])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return False
+
+            return math.isfinite(value) and 0 <= value <= upper_limit
+
+        sizing_ok = (
+            isinstance(sizing, dict)
+            and sizing.get("safe_volume_available") is True
+            and valid_sizing_number("max_safe_volume", float(info.volume_max))
+            and float(sizing.get("max_safe_volume", 0.0)) > 0
+            and valid_sizing_number(
+                "estimated_loss_at_safe_volume", allowed_risk
+            )
+            and valid_sizing_number(
+                "estimated_margin_at_safe_volume", free_margin
+            )
+        )
+
+        checks["safe_position_size_available"] = sizing_ok
 
         safe = all(checks.values())
 
@@ -894,16 +1060,27 @@ class MT5RiskManager:
         estimated_margin_at_safe_volume = None
         estimated_loss_at_safe_volume = None
 
-        if sizing is not None:
-            max_safe_volume = float(
-                sizing.get("max_safe_volume", 0.0)
-            )
-            estimated_margin_at_safe_volume = sizing.get(
-                "estimated_margin_at_safe_volume"
-            )
-            estimated_loss_at_safe_volume = sizing.get(
-                "estimated_loss_at_safe_volume"
-            )
+        if isinstance(sizing, dict):
+            try:
+                candidate_volume = float(sizing.get("max_safe_volume", 0.0))
+                if math.isfinite(candidate_volume) and candidate_volume > 0:
+                    max_safe_volume = candidate_volume
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+            for key, target in (
+                ("estimated_margin_at_safe_volume", "margin"),
+                ("estimated_loss_at_safe_volume", "loss"),
+            ):
+                try:
+                    value = float(sizing[key])
+                    if math.isfinite(value) and value >= 0:
+                        if target == "margin":
+                            estimated_margin_at_safe_volume = value
+                        else:
+                            estimated_loss_at_safe_volume = value
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
 
         return {
             "safe": safe,
@@ -917,36 +1094,19 @@ class MT5RiskManager:
             "minimum_volume": minimum_volume,
             "maximum_safe_volume": max_safe_volume,
             "entry_price": broker_entry_price,
-            "supplied_entry_price": float(entry_price),
-            "stop_loss": float(stop_loss),
-            "minimum_lot_loss": (
-                float(minimum_lot_loss)
-                if minimum_lot_loss is not None
-                else None
-            ),
-            "minimum_lot_margin": (
-                float(minimum_lot_margin)
-                if minimum_lot_margin is not None
-                else None
-            ),
-            "estimated_margin_at_safe_volume": (
-                float(estimated_margin_at_safe_volume)
-                if estimated_margin_at_safe_volume is not None
-                else None
-            ),
-            "estimated_loss_at_safe_volume": (
-                float(estimated_loss_at_safe_volume)
-                if estimated_loss_at_safe_volume is not None
-                else None
-            ),
+            "supplied_entry_price": supplied_entry,
+            "stop_loss": stop_loss,
+            "minimum_lot_loss": minimum_lot_loss,
+            "minimum_lot_margin": minimum_lot_margin,
+            "estimated_margin_at_safe_volume": estimated_margin_at_safe_volume,
+            "estimated_loss_at_safe_volume": estimated_loss_at_safe_volume,
             "spread_points": spread_points,
             "max_spread_points": self.max_spread_points,
-            "bid": float(tick.bid),
-            "ask": float(tick.ask),
+            "bid": bid,
+            "ask": ask,
             "checks": checks,
             "sizing": sizing,
         }
-
 
 def main():
     print("=" * 60)

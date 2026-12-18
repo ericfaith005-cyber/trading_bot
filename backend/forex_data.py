@@ -151,6 +151,7 @@ class ForexDataClient:
             "symbol": symbol,
             "interval": interval,
             "outputsize": outputsize,
+            "timezone": "UTC",
             "apikey": self.api_key,
         }
 
@@ -184,7 +185,7 @@ class ForexDataClient:
 
                 df = pd.DataFrame(values)
 
-                df["datetime"] = pd.to_datetime(df["datetime"])
+                df["datetime"] = pd.to_datetime(df["datetime"], utc=True)
 
                 for column in ["open", "high", "low", "close"]:
                     df[column] = pd.to_numeric(

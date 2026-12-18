@@ -3,11 +3,12 @@ Forex AI Trading Engine using Google Gemini.
 
 The AI analyzes Forex technical indicators and returns a structured
 trade decision. It does NOT determine the actual money risked per trade.
-That will be handled by the deterministic risk engine later.
+Position sizing is handled separately by the deterministic risk engine.
 """
 
 import json
 import logging
+import math
 import os
 
 from google import genai
@@ -27,6 +28,7 @@ class AITradingEngine:
             os.getenv("GEMINI_API_KEY")
             or os.getenv("GOOGLE_API_KEY")
         )
+
         if not api_key:
             logger.info(
                 "Gemini API key is not configured; using the local "
@@ -41,21 +43,53 @@ class AITradingEngine:
                 f"Could not initialize Gemini Client automatically: {e}"
             )
 
+    @staticmethod
+    def _finite_positive(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+        if not math.isfinite(number) or number <= 0:
+            return None
+
+        return number
+
+    @staticmethod
+    def _safe_float(value, default):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return default
+
+        return number if math.isfinite(number) else default
+
     def analyze_market(
         self,
         symbol: str,
         current_price: float,
         indicators_summary: dict,
     ) -> dict:
-        """
-        Analyze Forex market conditions and return a structured
-        trading decision.
-        """
+        """Analyze Forex market conditions and return a decision."""
+
+        price = self._finite_positive(current_price)
+
+        if price is None:
+            return self._hold_decision(
+                "Invalid current market price.",
+                "invalid",
+            )
+
+        if not isinstance(indicators_summary, dict):
+            return self._hold_decision(
+                "Invalid market indicators.",
+                "invalid",
+            )
 
         if not self.client:
             return self._fallback_rule_based(
                 indicators_summary,
-                current_price,
+                price,
             )
 
         prompt = f"""
@@ -64,7 +98,7 @@ You are an institutional Forex algorithmic trader and risk manager.
 Analyze the following technical market data for the Forex pair
 {symbol}.
 
-Current price: {current_price}
+Current price: {price}
 
 Technical indicators:
 - RSI (14): {indicators_summary.get('rsi', 'N/A')}
@@ -80,45 +114,26 @@ Technical indicators:
 - Recent Trend: {indicators_summary.get('trend_summary', 'Neutral')}
 
 Forex-specific instructions:
-
-1. Evaluate the market using trend, momentum, volatility, and
-   overbought/oversold conditions.
-
-2. BUY means the base currency is expected to strengthen against
-   the quote currency.
-
-3. SELL means the base currency is expected to weaken against
-   the quote currency.
-
-4. HOLD when the technical evidence is insufficient or conflicting.
-
-5. Use ATR to help estimate sensible stop-loss and take-profit
-   distances for the current pair.
-
-6. Do not assume that different Forex pairs have the same price
-   scale. EUR/USD and GBP/USD have different price precision from
-   USD/JPY and GBP/JPY.
-
+1. Evaluate trend, momentum, volatility and overbought/oversold conditions.
+2. BUY means the base currency is expected to strengthen.
+3. SELL means the base currency is expected to weaken.
+4. HOLD when evidence is insufficient or conflicting.
+5. Use ATR to estimate sensible stop-loss and take-profit distances.
+6. Account for different Forex pair price scales.
 7. Do not recommend excessive leverage.
+8. Never determine the actual account money at risk.
 
-8. Do not determine the actual account money at risk. A separate
-   deterministic risk-management system will calculate position
-   size later.
-
-Return STRICT JSON only.
-Do not use markdown.
-Do not include code fences.
+Return STRICT JSON only, without markdown or code fences.
 
 Schema:
-
 {{
   "signal": "BUY" | "SELL" | "HOLD",
-  "confidence": <float between 0.0 and 1.0>,
-  "suggested_allocation_pct": <float between 0.01 and 0.05>,
-  "stop_loss_price": <float>,
-  "take_profit_price": <float>,
-  "risk_reward_ratio": <float>,
-  "rationale": "<concise explanation>"
+  "confidence": 0.0,
+  "suggested_allocation_pct": 0.01,
+  "stop_loss_price": 0.0,
+  "take_profit_price": 0.0,
+  "risk_reward_ratio": 1.5,
+  "rationale": "Concise explanation"
 }}
 """
 
@@ -128,7 +143,12 @@ Schema:
                 contents=prompt,
             )
 
-            raw_text = response.text.strip()
+            raw_text = response.text
+
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                raise ValueError("Gemini returned an empty response.")
+
+            raw_text = raw_text.strip()
 
             if raw_text.startswith("```json"):
                 raw_text = raw_text[7:]
@@ -141,19 +161,38 @@ Schema:
 
             data = json.loads(raw_text.strip())
 
-            return self._validate_ai_response(
+            decision = self._validate_ai_response(
                 data,
                 symbol,
-                current_price,
+                price,
             )
+
+            decision["signal_source"] = "gemini"
+            return decision
 
         except Exception as e:
-            logger.error(f"Error calling Gemini AI: {e}")
+            logger.error("Gemini analysis failed: %s", e)
 
-            return self._fallback_rule_based(
+            decision = self._fallback_rule_based(
                 indicators_summary,
-                current_price,
+                price,
             )
+
+            decision["fallback_reason"] = "gemini_request_or_response_failed"
+            return decision
+
+    @staticmethod
+    def _hold_decision(reason, source):
+        return {
+            "signal": "HOLD",
+            "confidence": 0.0,
+            "suggested_allocation_pct": 0.0,
+            "stop_loss_price": 0.0,
+            "take_profit_price": 0.0,
+            "risk_reward_ratio": 0.0,
+            "rationale": reason,
+            "signal_source": source,
+        }
 
     def _validate_ai_response(
         self,
@@ -161,84 +200,106 @@ Schema:
         symbol: str,
         price: float,
     ) -> dict:
-        """Validate and normalize Gemini's response."""
+        """Validate and normalize an AI response."""
 
-        valid_signals = {"BUY", "SELL", "HOLD"}
-
-        signal = str(
-            data.get("signal", "HOLD")
-        ).upper()
-
-        if signal not in valid_signals:
-            signal = "HOLD"
-
-        try:
-            confidence = float(
-                data.get("confidence", 0.5)
+        if not isinstance(data, dict):
+            return self._hold_decision(
+                "AI response must be a JSON object.",
+                "gemini",
             )
-        except (TypeError, ValueError):
-            confidence = 0.5
 
-        confidence = max(
-            0.0,
-            min(1.0, confidence),
+        price = self._finite_positive(price)
+
+        if price is None:
+            return self._hold_decision(
+                "Invalid entry reference price.",
+                "gemini",
+            )
+
+        signal = str(data.get("signal", "HOLD")).strip().upper()
+
+        if signal not in {"BUY", "SELL", "HOLD"}:
+            return self._hold_decision(
+                "AI returned an unsupported signal.",
+                "gemini",
+            )
+
+        confidence = self._safe_float(
+            data.get("confidence"),
+            -1.0,
         )
 
-        try:
-            allocation = float(
-                data.get(
-                    "suggested_allocation_pct",
-                    0.05,
-                )
-            )
-        except (TypeError, ValueError):
-            allocation = 0.05
-
-        allocation = max(
-            0.01,
-            min(0.05, allocation),
+        allocation = self._safe_float(
+            data.get("suggested_allocation_pct"),
+            -1.0,
         )
 
-        try:
-            stop_loss = float(
-                data["stop_loss_price"]
-            )
-        except (KeyError, TypeError, ValueError):
-            stop_loss = price
+        risk_reward = self._safe_float(
+            data.get("risk_reward_ratio"),
+            -1.0,
+        )
 
-        try:
-            take_profit = float(
-                data["take_profit_price"]
-            )
-        except (KeyError, TypeError, ValueError):
-            take_profit = price
+        stop_loss = self._finite_positive(
+            data.get("stop_loss_price")
+        )
 
-        try:
-            risk_reward = float(
-                data.get("risk_reward_ratio", 1.5)
-            )
-        except (TypeError, ValueError):
-            risk_reward = 1.5
+        take_profit = self._finite_positive(
+            data.get("take_profit_price")
+        )
 
         rationale = str(
-            data.get(
-                "rationale",
-                "No rationale provided.",
-            )
+            data.get("rationale", "No rationale provided.")
         )
 
-        # Basic directional sanity checks.
-        # BUY should normally have SL below entry and TP above entry.
-        if signal == "BUY":
-            if stop_loss >= price or take_profit <= price:
-                signal = "HOLD"
-                confidence = min(confidence, 0.5)
+        if not 0.0 <= confidence <= 1.0:
+            return self._hold_decision(
+                "Invalid AI confidence value.",
+                "gemini",
+            )
 
-        # SELL should normally have SL above entry and TP below entry.
+        if not 0.01 <= allocation <= 0.05:
+            return self._hold_decision(
+                "Invalid AI suggested allocation.",
+                "gemini",
+            )
+
+        if risk_reward <= 0:
+            return self._hold_decision(
+                "Invalid risk/reward value.",
+                "gemini",
+            )
+
+        if signal == "HOLD":
+            return {
+                "signal": "HOLD",
+                "confidence": confidence,
+                "suggested_allocation_pct": 0.0,
+                "stop_loss_price": 0.0,
+                "take_profit_price": 0.0,
+                "risk_reward_ratio": 0.0,
+                "rationale": rationale,
+                "signal_source": "gemini",
+            }
+
+        if stop_loss is None or take_profit is None:
+            return self._hold_decision(
+                "Missing or invalid stop-loss/take-profit.",
+                "gemini",
+            )
+
+        if signal == "BUY":
+            if not (stop_loss < price < take_profit):
+                return self._hold_decision(
+                    "BUY stop-loss or take-profit is invalid.",
+                    "gemini",
+                )
+
         elif signal == "SELL":
-            if stop_loss <= price or take_profit >= price:
-                signal = "HOLD"
-                confidence = min(confidence, 0.5)
+            if not (take_profit < price < stop_loss):
+                return self._hold_decision(
+                    "SELL stop-loss or take-profit is invalid.",
+                    "gemini",
+                )
 
         return {
             "signal": signal,
@@ -256,31 +317,48 @@ Schema:
         price: float,
     ) -> dict:
         """
-        Deterministic Forex fallback used when Gemini is unavailable.
-
-        Uses trend, momentum, RSI and ATR together. It is intentionally
-        conservative and never places broker orders by itself.
+        Deterministic Forex fallback.
+        Uses trend, momentum, RSI and ATR.
+        Never places broker orders.
         """
 
-        rsi = float(ind.get("rsi", 50))
-        ema_9 = float(ind.get("ema_9", price))
-        ema_21 = float(ind.get("ema_21", price))
-        ema_50 = float(ind.get("ema_50", price))
-        macd_hist = float(ind.get("macd_hist", 0))
-        atr = abs(float(ind.get("atr", price * 0.001)))
+        price = self._finite_positive(price)
 
-        if atr <= 0:
-            atr = price * 0.001
+        if price is None or not isinstance(ind, dict):
+            return self._hold_decision(
+                "Invalid fallback market data.",
+                "fallback",
+            )
+
+        rsi = self._safe_float(ind.get("rsi", 50), 50)
+        ema_9 = self._safe_float(ind.get("ema_9", price), price)
+        ema_21 = self._safe_float(ind.get("ema_21", price), price)
+        ema_50 = self._safe_float(ind.get("ema_50", price), price)
+        macd_hist = self._safe_float(ind.get("macd_hist", 0), 0)
+        atr = abs(
+            self._safe_float(ind.get("atr", price * 0.001),
+                             price * 0.001)
+        )
+
+        if atr <= 0 or not math.isfinite(atr):
+            return self._hold_decision(
+                "Invalid ATR; fallback cannot calculate safe levels.",
+                "fallback",
+            )
 
         signal = "HOLD"
         confidence = 0.5
-        stop_loss = price
-        take_profit = price
+        stop_loss = 0.0
+        take_profit = 0.0
 
         bullish_trend = ema_9 > ema_21 > ema_50
         bearish_trend = ema_9 < ema_21 < ema_50
         bullish_momentum = macd_hist > 0
         bearish_momentum = macd_hist < 0
+
+        rationale = (
+            "Trend and momentum signals are mixed; fallback remains HOLD."
+        )
 
         if bullish_trend and bullish_momentum:
             signal = "BUY"
@@ -288,23 +366,18 @@ Schema:
             if 45 <= rsi <= 70:
                 confidence = 0.82
                 rationale = (
-                    "Bullish trend is supported by EMA 9/21/50 alignment "
-                    "and positive MACD momentum, with RSI still below the "
-                    "overbought zone."
+                    "Bullish EMA alignment and positive MACD momentum; "
+                    "RSI remains below the overbought zone."
                 )
             elif rsi > 70:
                 confidence = 0.70
                 rationale = (
-                    "Bullish trend is supported by EMA 9/21/50 alignment "
-                    "and positive MACD momentum, but RSI is overbought, "
-                    "so confidence is reduced because the move is extended."
+                    "Bullish trend and MACD, but RSI is overbought."
                 )
             else:
                 confidence = 0.75
                 rationale = (
-                    "Bullish trend and positive MACD support a BUY, while "
-                    "RSI provides less confirmation than the primary trend "
-                    "signals."
+                    "Bullish trend and positive MACD support a BUY."
                 )
 
             stop_loss = price - (2 * atr)
@@ -316,35 +389,24 @@ Schema:
             if 30 <= rsi <= 55:
                 confidence = 0.82
                 rationale = (
-                    "Bearish trend is supported by EMA 9/21/50 alignment "
-                    "and negative MACD momentum, with RSI still above the "
-                    "oversold zone."
+                    "Bearish EMA alignment and negative MACD momentum; "
+                    "RSI remains above the oversold zone."
                 )
             elif rsi < 30:
                 confidence = 0.70
                 rationale = (
-                    "Bearish trend is supported by EMA 9/21/50 alignment "
-                    "and negative MACD momentum, but RSI is oversold, so "
-                    "confidence is reduced because the move is extended."
+                    "Bearish trend and MACD, but RSI is oversold."
                 )
             else:
                 confidence = 0.75
                 rationale = (
-                    "Bearish trend and negative MACD support a SELL, while "
-                    "RSI provides less confirmation than the primary trend "
-                    "signals."
+                    "Bearish trend and negative MACD support a SELL."
                 )
 
             stop_loss = price + (2 * atr)
             take_profit = price - (3 * atr)
 
-        else:
-            rationale = (
-                "Trend and momentum signals are mixed, so the deterministic "
-                "Forex fallback remains in HOLD."
-            )
-
-        return {
+        decision = {
             "signal": signal,
             "confidence": confidence,
             "suggested_allocation_pct": 0.05,
@@ -352,4 +414,21 @@ Schema:
             "take_profit_price": take_profit,
             "risk_reward_ratio": 1.5,
             "rationale": rationale,
+            "signal_source": "fallback",
         }
+
+        if signal == "BUY":
+            if not (0 < stop_loss < price < take_profit):
+                return self._hold_decision(
+                    "Fallback BUY levels failed validation.",
+                    "fallback",
+                )
+
+        elif signal == "SELL":
+            if not (0 < take_profit < price < stop_loss):
+                return self._hold_decision(
+                    "Fallback SELL levels failed validation.",
+                    "fallback",
+                )
+
+        return decision

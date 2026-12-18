@@ -1,7 +1,7 @@
 from mt5_risk import MT5RiskManager
 
 risk = MT5RiskManager(
-    max_risk_pct=0.01,
+    max_risk_pct=0.0025,
     max_spread_points=50,
 )
 
